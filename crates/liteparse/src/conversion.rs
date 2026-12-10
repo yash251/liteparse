@@ -206,25 +206,55 @@ pub async fn convert_to_pdf(
     ))
 }
 
+/// How long a timed-out command's process group gets to exit after SIGTERM
+/// before it is sent SIGKILL.
+#[cfg(unix)]
+const TERMINATE_GRACE: tokio::time::Duration = tokio::time::Duration::from_secs(2);
+
+/// Send SIGTERM to the process group `pgid`, wait [`TERMINATE_GRACE`], then
+/// send SIGKILL. Errors (for example, the group is already gone) are ignored.
+///
+/// The caller must not have reaped the group leader yet: while the leader is
+/// unreaped (even as a zombie) its pid, and so `pgid`, cannot be reused.
+#[cfg(unix)]
+async fn terminate_process_group(pgid: u32) {
+    let Ok(pgid) = libc::pid_t::try_from(pgid) else {
+        return;
+    };
+    // SAFETY: killpg only sends a signal; it has no memory-safety preconditions.
+    unsafe { libc::killpg(pgid, libc::SIGTERM) };
+    tokio::time::sleep(TERMINATE_GRACE).await;
+    // SAFETY: as above.
+    unsafe { libc::killpg(pgid, libc::SIGKILL) };
+}
+
 /// Execute command with timeout
+///
+/// On Unix the command runs in its own process group, and on timeout the whole
+/// group is terminated, not only the direct child. LibreOffice's `soffice`
+/// launcher starts `oosplash`, which starts `soffice.bin`; killing just the
+/// launcher would leave the converter running.
 pub async fn execute_command(
     command: &str,
     args: Vec<&str>,
     timeout_ms: u64,
 ) -> Result<String, LiteParseError> {
-    let proc = tokio::process::Command::new(command)
-        .args(args)
+    let mut cmd = tokio::process::Command::new(command);
+    cmd.args(args)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()?;
-    match tokio::time::timeout(
-        tokio::time::Duration::from_millis(timeout_ms),
-        proc.wait_with_output(),
-    )
-    .await
-    {
+        .kill_on_drop(true);
+    #[cfg(unix)]
+    cmd.process_group(0);
+    let proc = cmd.spawn()?;
+    #[cfg(unix)]
+    let pgid = proc.id();
+    // Pinned and polled by reference so that on timeout the child is still
+    // unreaped while its group is signalled; dropping it reaps the leader.
+    let output = proc.wait_with_output();
+    tokio::pin!(output);
+    match tokio::time::timeout(tokio::time::Duration::from_millis(timeout_ms), &mut output).await {
         Ok(Ok(output)) => {
             let stdout = String::from_utf8_lossy(&output.stdout).to_string();
             let stderr = String::from_utf8_lossy(&output.stderr).to_string();
@@ -237,9 +267,15 @@ pub async fn execute_command(
             }
         }
         Ok(Err(e)) => Err(LiteParseError::Conversion(format!("Command error: {e}"))),
-        Err(_) => Err(LiteParseError::Conversion(format!(
-            "Command timed out after {timeout_ms}ms"
-        ))),
+        Err(_) => {
+            #[cfg(unix)]
+            if let Some(pgid) = pgid {
+                terminate_process_group(pgid).await;
+            }
+            Err(LiteParseError::Conversion(format!(
+                "Command timed out after {timeout_ms}ms"
+            )))
+        }
     }
 }
 
@@ -637,6 +673,43 @@ mod tests {
         let r = execute_command("sleep", vec!["5"], 50).await;
         assert!(r.is_err());
         assert!(r.unwrap_err().to_string().contains("timed out"));
+    }
+
+    /// A timed-out command must not leave its descendants running. LibreOffice's
+    /// `soffice` launcher starts `oosplash`, which starts `soffice.bin`; killing
+    /// only the direct child orphans the converter (#751). The shell here stands
+    /// in for the launcher and the backgrounded `sleep` for `soffice.bin`.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_execute_command_timeout_kills_descendants() {
+        let tmp = tempfile::tempdir().unwrap();
+        let pid_file = tmp.path().join("pid");
+        let script = format!("sleep 30 & echo $! > '{}'; wait", pid_file.display());
+
+        let r = execute_command("sh", vec!["-c", &script], 500).await;
+        assert!(r.unwrap_err().to_string().contains("timed out"));
+
+        let pid: libc::pid_t = std::fs::read_to_string(&pid_file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        // The orphan is reaped by init, so give it a moment to disappear.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let mut alive = true;
+        while std::time::Instant::now() < deadline {
+            // SAFETY: signal 0 only checks whether the process exists.
+            if unsafe { libc::kill(pid, 0) } != 0 {
+                alive = false;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        if alive {
+            // SAFETY: clean up the leaked grandchild before failing.
+            unsafe { libc::kill(pid, libc::SIGKILL) };
+            panic!("grandchild {pid} still running after the command timed out");
+        }
     }
 
     #[tokio::test]

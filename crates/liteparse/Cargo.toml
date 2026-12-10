@@ -77,6 +77,10 @@ zip = { version = "9.8.1", default-features = false, features = ["deflate"], opt
 rmp = "0.8"
 tokio = { version = "1.52.3", features = ["rt-multi-thread", "fs", "process"] }
 
+# Signals the LibreOffice process group on conversion timeout (see conversion.rs).
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 # tract-onnx-opl pulls rand -> getrandom, which in the browser needs its JS backend
